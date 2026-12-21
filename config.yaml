@@ -1,0 +1,32 @@
+# Drone Single-Image YOLO11n + Cube Orange Geotagging Configuration
+
+camera:
+  source: "0"
+  width: 1280
+  height: 720
+  vflip: true
+  exposure_us: 0 # 0 = automatic exposure
+  hfov: 56.8
+  calib: null # Optional path to camera_calibration.yaml
+
+mount:
+  pitch_deg: -60.0
+  roll_deg: 0.0
+  yaw_deg: 0.0
+
+raycast:
+  min_grazing_angle_deg: 25.0 # Set to null for auto (45 at -90, 30 at -60, 25 at -30)
+  max_usable_range_m: 75.0
+
+yolo:
+  ncnn_dir: "models/yolo11n_ncnn_model"
+  onnx_path: "models/yolo11n_640.onnx"
+  imgsz: 640
+  conf: 0.25
+  nms: 0.45
+
+mavlink:
+  connection: "udpin:127.0.0.1:14552"
+  baud: 115200
+
+output_dir: "output"
