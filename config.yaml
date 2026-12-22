@@ -4,9 +4,9 @@ camera:
   source: "0"
   width: 1280
   height: 720
-  vflip: true
+  vflip: false
   exposure_us: 0 # 0 = automatic exposure
-  hfov: 56.8
+  hfov: 94.4 # 2x2 binned 1280x720 mode of IMX219 120 DFOV
   calib: null # Optional path to camera_calibration.yaml
 
 mount:

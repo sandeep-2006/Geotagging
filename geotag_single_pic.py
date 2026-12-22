@@ -78,7 +78,7 @@ def main() -> None:
     parser.add_argument("--nms", type=float, default=0.45)
     parser.add_argument("--mavlink", default="udpin:127.0.0.1:14552", help="Cube Orange MAVLink connection")
     parser.add_argument("--baud", type=int, default=115200)
-    parser.add_argument("--hfov", type=float, default=56.8)
+    parser.add_argument("--hfov", type=float, default=94.4)
     parser.add_argument("--calib", default=None, help="Optional camera_calibration.yaml")
     parser.add_argument("--mount-pitch", type=float, default=-30.0)
     parser.add_argument("--mount-roll", type=float, default=0.0)

@@ -42,24 +42,24 @@ except ImportError:
 
 
 def capture_single_frame(
-    camera: str, width: int, height: int, exposure_us: int, vflip: bool = True
+    camera: str, width: int, height: int, exposure_us: int, vflip: bool = False
 ) -> tuple[Any, Optional[int]]:
-    # Use 1920x1080 1:1 unbinned sensor mode + hardware ScalerCrop for 1:1 1280x720 output
+    # Use native 2x2 binned sensor mode directly (no ScalerCrop)
     if HAS_PICAMERA2 and camera == "0":
         picam2 = Picamera2()
         kwargs: Dict[str, Any] = {
             "main": {"size": (width, height), "format": "BGR888"},
-            "sensor": {"output_size": (1920, 1080)},
         }
+        sensor_modes = getattr(picam2, "sensor_modes", None) or []
+        if any(m.get("size") == (width, height) for m in sensor_modes):
+            kwargs["sensor"] = {"output_size": (width, height)}
         if vflip and Transform is not None:
             kwargs["transform"] = Transform(vflip=1)
         config = picam2.create_still_configuration(**kwargs)
         picam2.configure(config)
         picam2.start()
         try:
-            crop_x = (3280 - width) // 2
-            crop_y = (2464 - height) // 2
-            controls: Dict[str, Any] = {"ScalerCrop": (crop_x, crop_y, width, height)}
+            controls: Dict[str, Any] = {}
             if exposure_us > 0:
                 controls["AeEnable"] = False
                 controls["ExposureTime"] = exposure_us
@@ -177,7 +177,7 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--exposure-us", type=int, default=0, help="Shutter exposure in us (0 = auto)")
-    parser.add_argument("--vflip", action=argparse.BooleanOptionalAction, default=True, help="Vertically flip IMX219 camera image")
+    parser.add_argument("--vflip", action=argparse.BooleanOptionalAction, default=False, help="Vertically flip IMX219 camera image")
     parser.add_argument("--ncnn-dir", default="models/yolo11n_ncnn_model")
     parser.add_argument("--onnx-path", default="models/yolo11n_640.onnx")
     parser.add_argument("--imgsz", type=int, default=640)
@@ -185,7 +185,7 @@ def main() -> None:
     parser.add_argument("--nms", type=float, default=0.45)
     parser.add_argument("--mavlink", default="udpin:127.0.0.1:14552", help="Cube Orange MAVLink connection")
     parser.add_argument("--baud", type=int, default=115200)
-    parser.add_argument("--hfov", type=float, default=56.8, help="HFOV deg (56.8 for 1:1 1280x720 crop of IMX219 120 DFOV)")
+    parser.add_argument("--hfov", type=float, default=94.4, help="HFOV deg (94.4 for 2x2 binned 1280x720 mode of IMX219 120 DFOV)")
     parser.add_argument("--calib", default=None, help="Optional camera_calibration.yaml (recommended for IMX219 fisheye)")
     parser.add_argument("--mount-pitch", type=float, default=-30.0)
     parser.add_argument("--mount-roll", type=float, default=0.0)

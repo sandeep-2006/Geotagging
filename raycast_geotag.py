@@ -18,7 +18,7 @@ class CameraModel:
         self,
         width: int,
         height: int,
-        hfov_deg: float = 56.8,
+        hfov_deg: float = 94.4,
         calib_yaml: Optional[str] = None,
     ):
         self.width = width
