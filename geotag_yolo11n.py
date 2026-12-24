@@ -21,6 +21,7 @@ Behavior:
 import argparse
 import json
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -29,7 +30,12 @@ import cv2
 import yaml
 
 from cube_orange_mavlink import CubeOrangeMavlinkReader, TelemetryState
-from raycast_geotag import CameraModel, RayCastEngine
+from raycast_geotag import (
+    CameraModel,
+    RayCastEngine,
+    load_calibration_yaml,
+    undistort_and_center_crop,
+)
 from yolo11n_detector import Yolo11nPersonDetector
 
 try:
@@ -76,6 +82,9 @@ def capture_single_frame(
             finally:
                 req.release()
 
+            # Picamera2 BGR888 delivers RGB byte order; reverse to OpenCV BGR
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+
             if vflip and Transform is None:
                 frame = cv2.flip(frame, 0)
             return frame, int(actual_exposure_us) if actual_exposure_us else None
@@ -121,6 +130,93 @@ def wait_for_valid_telemetry(mav: CubeOrangeMavlinkReader, timeout_s: float = 15
             return telem
         time.sleep(0.1)
     raise TimeoutError("Timed out waiting for Cube Orange GPS and ATTITUDE telemetry.")
+
+
+CALIB_CROP_WIDTH = 1920
+CALIB_CROP_HEIGHT = 1080
+CALIB_CROP_HFOV_DEG = 54.95
+CALIB_CROP_VFOV_DEG = 32.61
+KNOWN_CALIB_FILES = (
+    "camera_calibration.yaml",
+    "camera_calibration_fisheye.yaml",
+    "camera_calibration_pinhole.yaml",
+)
+
+
+def resolve_calib_path(calib_arg: str) -> str:
+    if os.path.isfile(calib_arg):
+        return os.path.abspath(calib_arg)
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(script_dir)
+    for base in (os.getcwd(), script_dir, parent_dir):
+        candidate = os.path.join(base, calib_arg)
+        if os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    raise FileNotFoundError(f"Calibration file not found: {calib_arg}")
+
+
+def discover_calib_files() -> List[str]:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(script_dir)
+    search_dirs = [os.getcwd(), script_dir, parent_dir]
+    found: List[str] = []
+    seen = set()
+
+    for name in KNOWN_CALIB_FILES:
+        for d in search_dirs:
+            path = os.path.abspath(os.path.join(d, name))
+            if os.path.isfile(path) and path not in seen:
+                found.append(path)
+                seen.add(path)
+                break
+
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        for fname in sorted(os.listdir(d)):
+            if fname.endswith((".yaml", ".yml")) and "calib" in fname.lower():
+                path = os.path.abspath(os.path.join(d, fname))
+                if os.path.isfile(path) and path not in seen:
+                    found.append(path)
+                    seen.add(path)
+    return found
+
+
+def select_calib_interactively() -> Optional[str]:
+    candidates = discover_calib_files()
+    if not candidates:
+        return None
+
+    print("\nAvailable calibration YAML files:")
+    for idx, path in enumerate(candidates, start=1):
+        name = os.path.basename(path)
+        try:
+            meta = load_calibration_yaml(path)
+            w, h = meta.get("image_width"), meta.get("image_height")
+            mtype = meta.get("model_type", "pinhole")
+            if w == 3280 and h == 2464:
+                desc = f"{mtype}, capture 3280x2464 -> undistort -> crop 1920x1080 (HFOV={CALIB_CROP_HFOV_DEG}, VFOV={CALIB_CROP_VFOV_DEG})"
+            else:
+                desc = f"{mtype}, default capture ({w}x{h})"
+        except Exception:
+            desc = path
+        print(f"  {idx}. {name} [{desc}]")
+    print("  0. None (use default config hfov without calibration YAML)")
+
+    while True:
+        choice = input(f"Choose calibration file [0-{len(candidates)}] or enter path: ").strip()
+        if choice == "" or choice == "0":
+            return None
+        if choice.isdigit():
+            idx = int(choice)
+            if 1 <= idx <= len(candidates):
+                return candidates[idx - 1]
+            print(f"Invalid selection: {choice}")
+            continue
+        try:
+            return resolve_calib_path(choice)
+        except FileNotFoundError as exc:
+            print(exc)
 
 
 def iso_utc(ts: float) -> Optional[str]:
@@ -201,6 +297,47 @@ def main() -> None:
     def fmt_val(key: str, val: Any) -> str:
         return f"{val} (default)" if val == base_defaults.get(key) else f"{val}"
 
+    if args.calib and args.calib.lower() == "select":
+        calib_path = select_calib_interactively()
+    elif args.calib:
+        calib_path = resolve_calib_path(args.calib)
+    elif sys.stdin.isatty():
+        calib_path = select_calib_interactively()
+    else:
+        calib_path = None
+
+    calib_data: Optional[Dict[str, Any]] = None
+    use_undistort_crop = False
+    capture_width = args.width
+    capture_height = args.height
+    effective_hfov = args.hfov
+    effective_vfov: Optional[float] = None
+
+    if calib_path is not None:
+        calib_data = load_calibration_yaml(calib_path)
+        calib_w = calib_data.get("image_width")
+        calib_h = calib_data.get("image_height")
+        if calib_w == 3280 and calib_h == 2464:
+            use_undistort_crop = True
+            capture_width = calib_w
+            capture_height = calib_h
+            effective_hfov = CALIB_CROP_HFOV_DEG
+            effective_vfov = CALIB_CROP_VFOV_DEG
+            print(
+                f"[CALIB] {os.path.basename(calib_path)} ({calib_data['model_type']}): "
+                f"capture {capture_width}x{capture_height} -> undistort -> crop "
+                f"{CALIB_CROP_WIDTH}x{CALIB_CROP_HEIGHT} (HFOV={effective_hfov}, VFOV={effective_vfov})"
+            )
+        else:
+            print(
+                f"[CALIB] {os.path.basename(calib_path)}: "
+                f"default capture {capture_width}x{capture_height} with calibration YAML"
+            )
+    else:
+        print(
+            f"[CALIB] None: default capture {capture_width}x{capture_height} with HFOV={effective_hfov}"
+        )
+
     detector = Yolo11nPersonDetector(
         ncnn_dir=args.ncnn_dir,
         onnx_path=args.onnx_path,
@@ -224,7 +361,7 @@ def main() -> None:
                 raise RuntimeError(f"Could not read image: {args.image}")
         else:
             frame, actual_exposure_us = capture_single_frame(
-                args.camera, args.width, args.height, args.exposure_us, vflip=args.vflip
+                args.camera, capture_width, capture_height, args.exposure_us, vflip=args.vflip
             )
 
         if actual_exposure_us and actual_exposure_us > 0:
@@ -237,8 +374,25 @@ def main() -> None:
     finally:
         mav.stop()
 
+    if use_undistort_crop and calib_data is not None:
+        raw_h, raw_w = frame.shape[:2]
+        if (raw_w, raw_h) != (capture_width, capture_height):
+            raise RuntimeError(
+                f"Expected {capture_width}x{capture_height} frame for {os.path.basename(calib_path)}, "
+                f"got {raw_w}x{raw_h}."
+            )
+        frame = undistort_and_center_crop(
+            frame, calib_data, crop_width=CALIB_CROP_WIDTH, crop_height=CALIB_CROP_HEIGHT
+        )
+
     img_h, img_w = frame.shape[:2]
-    camera_model = CameraModel(img_w, img_h, hfov_deg=args.hfov, calib_yaml=args.calib)
+    camera_model = CameraModel(
+        img_w,
+        img_h,
+        hfov_deg=effective_hfov,
+        calib_yaml=None if use_undistort_crop else calib_path,
+        vfov_deg=effective_vfov,
+    )
     raycast = RayCastEngine(
         camera=camera_model,
         mount_pitch_deg=args.mount_pitch,
@@ -329,6 +483,9 @@ def main() -> None:
     record = {
         "capture_timestamp": capture_ts,
         "capture_timestamp_utc": iso_utc(capture_ts),
+        "calibration_file": calib_path,
+        "image_size": [img_w, img_h],
+        "undistort_and_crop": use_undistort_crop,
         "shutter_speed_us": actual_exposure_us,
         "annotated_image": annotated_path,
         "human_detected": len(detections) > 0,

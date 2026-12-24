@@ -4,13 +4,71 @@ Camera Intrinsics, 3D Coordinate Transforms, Ground Raycasting & WGS84 Projectio
 
 import math
 import os
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
 import yaml
 
 from cube_orange_mavlink import TelemetryState
+
+
+def load_calibration_yaml(calib_yaml: str) -> Dict[str, Any]:
+    with open(calib_yaml, "r") as f:
+        data = yaml.safe_load(f) or {}
+
+    raw_k = data.get("camera_matrix") if "camera_matrix" in data else data.get("K")
+    if raw_k is None:
+        raise KeyError(f"Calibration file {calib_yaml} is missing 'camera_matrix' or 'K'.")
+    K = np.array(raw_k, dtype=np.float64).reshape(3, 3)
+
+    if "dist_coeffs" in data:
+        raw_d = data["dist_coeffs"]
+    elif "dist_coeff" in data:
+        raw_d = data["dist_coeff"]
+    elif "D" in data:
+        raw_d = data["D"]
+    else:
+        raw_d = []
+    D = np.array(raw_d, dtype=np.float64).ravel()
+
+    return {
+        "model_type": str(data.get("model_type", "pinhole")).strip().lower(),
+        "image_width": int(data["image_width"]) if "image_width" in data else None,
+        "image_height": int(data["image_height"]) if "image_height" in data else None,
+        "hfov_deg": float(data["hfov_deg"]) if "hfov_deg" in data else None,
+        "vfov_deg": float(data["vfov_deg"]) if "vfov_deg" in data else None,
+        "K": K,
+        "D": D,
+    }
+
+
+def undistort_and_center_crop(
+    frame: np.ndarray,
+    calib_data: Dict[str, Any],
+    crop_width: int = 1920,
+    crop_height: int = 1080,
+) -> np.ndarray:
+    K = calib_data["K"]
+    D = calib_data["D"]
+    model_type = calib_data["model_type"]
+
+    if D.size > 0 and np.any(D != 0):
+        if model_type == "fisheye":
+            undistorted = cv2.fisheye.undistortImage(frame, K, D, Knew=K)
+        else:
+            undistorted = cv2.undistort(frame, K, D, None, K)
+    else:
+        undistorted = frame
+
+    img_h, img_w = undistorted.shape[:2]
+    if img_w < crop_width or img_h < crop_height:
+        raise ValueError(
+            f"Undistorted image ({img_w}x{img_h}) is smaller than crop size ({crop_width}x{crop_height})."
+        )
+    x0 = (img_w - crop_width) // 2
+    y0 = (img_h - crop_height) // 2
+    return undistorted[y0 : y0 + crop_height, x0 : x0 + crop_width]
 
 
 class CameraModel:
@@ -20,28 +78,46 @@ class CameraModel:
         height: int,
         hfov_deg: float = 94.4,
         calib_yaml: Optional[str] = None,
+        vfov_deg: Optional[float] = None,
     ):
         self.width = width
         self.height = height
+        self.model_type = "pinhole"
         self.D: Optional[np.ndarray] = None
 
         if calib_yaml and os.path.exists(calib_yaml):
-            with open(calib_yaml, "r") as f:
-                data = yaml.safe_load(f)
-            self.K = np.array(data["camera_matrix"], dtype=np.float64).reshape(3, 3)
-            self.D = np.array(data["dist_coeff"], dtype=np.float64).ravel()
+            calib = load_calibration_yaml(calib_yaml)
+            self.model_type = calib["model_type"]
+            self.K = calib["K"].copy()
+            calib_w = calib.get("image_width")
+            calib_h = calib.get("image_height")
+            if calib_w and calib_h and (width != calib_w or height != calib_h):
+                sx = width / float(calib_w)
+                sy = height / float(calib_h)
+                self.K[0, 0] *= sx
+                self.K[0, 2] *= sx
+                self.K[1, 1] *= sy
+                self.K[1, 2] *= sy
+            self.D = calib["D"] if calib["D"].size > 0 else None
         else:
-            hfov_rad = math.radians(hfov_deg)
-            fx = (width * 0.5) / math.tan(hfov_rad * 0.5)
+            fx = (width * 0.5) / math.tan(math.radians(hfov_deg) * 0.5)
+            fy = (
+                (height * 0.5) / math.tan(math.radians(vfov_deg) * 0.5)
+                if vfov_deg is not None
+                else fx
+            )
             self.K = np.array(
-                [[fx, 0.0, width * 0.5], [0.0, fx, height * 0.5], [0.0, 0.0, 1.0]],
+                [[fx, 0.0, width * 0.5], [0.0, fy, height * 0.5], [0.0, 0.0, 1.0]],
                 dtype=np.float64,
             )
 
     def pixel_to_ray(self, u: float, v: float) -> np.ndarray:
         if self.D is not None and np.any(self.D != 0):
             pts = np.array([[[u, v]]], dtype=np.float64)
-            undist = cv2.undistortPoints(pts, self.K, self.D)
+            if self.model_type == "fisheye":
+                undist = cv2.fisheye.undistortPoints(pts, self.K, self.D)
+            else:
+                undist = cv2.undistortPoints(pts, self.K, self.D)
             x, y = float(undist[0, 0, 0]), float(undist[0, 0, 1])
         else:
             x = (u - self.K[0, 2]) / self.K[0, 0]
