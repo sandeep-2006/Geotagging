@@ -253,6 +253,7 @@ def load_config_defaults(config_path: str) -> Dict[str, Any]:
         "imgsz": yolo.get("imgsz"),
         "conf": yolo.get("conf"),
         "nms": yolo.get("nms"),
+        "tiled": yolo.get("tiled"),
         "mavlink": mav.get("connection"),
         "baud": mav.get("baud"),
         "output_dir": cfg.get("output_dir"),
@@ -277,8 +278,9 @@ def main() -> None:
     parser.add_argument("--ncnn-dir", default="models/yolo11n_ncnn_model")
     parser.add_argument("--onnx-path", default="models/yolo11n_640.onnx")
     parser.add_argument("--imgsz", type=int, default=640)
-    parser.add_argument("--conf", type=float, default=0.25)
+    parser.add_argument("--conf", type=float, default=0.15)
     parser.add_argument("--nms", type=float, default=0.45)
+    parser.add_argument("--tiled", action=argparse.BooleanOptionalAction, default=True, help="Run overlapping 640x640 tiles in addition to full-frame pass")
     parser.add_argument("--mavlink", default="udpin:127.0.0.1:14552", help="Cube Orange MAVLink connection")
     parser.add_argument("--baud", type=int, default=115200)
     parser.add_argument("--hfov", type=float, default=94.4, help="HFOV deg (94.4 for 2x2 binned 1280x720 mode of IMX219 120 DFOV)")
@@ -344,6 +346,7 @@ def main() -> None:
         imgsz=args.imgsz,
         confidence_threshold=args.conf,
         nms_threshold=args.nms,
+        tiled=args.tiled,
     )
 
     mav = CubeOrangeMavlinkReader(args.mavlink, baud=args.baud)
@@ -416,7 +419,7 @@ def main() -> None:
     )
 
     if not detections:
-        print("no human")
+        print(f"no human (max person conf={detector.last_max_score:.3f}, threshold={args.conf})")
     else:
         annotated = frame.copy()
 

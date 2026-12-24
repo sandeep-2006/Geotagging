@@ -2,7 +2,7 @@
 YOLO11n Person Detection Model (NCNN primary, ONNX Runtime fallback).
 
 Raw anchor head [84, N] filtered for COCO class 0 (person),
-confidence_threshold = 0.25, nms_threshold = 0.45.
+with optional tiled inference for small/aerial person detection.
 """
 
 import os
@@ -47,14 +47,29 @@ class Yolo11nPersonDetector:
         ncnn_dir: str = "models/yolo11n_ncnn_model",
         onnx_path: str = "models/yolo11n_640.onnx",
         imgsz: int = 640,
-        confidence_threshold: float = 0.25,
+        confidence_threshold: float = 0.15,
         nms_threshold: float = 0.45,
         num_threads: int = 4,
+        tiled: bool = True,
+        tile_overlap: float = 0.25,
     ):
         self.imgsz = imgsz
         self.conf_thresh = confidence_threshold
         self.nms_thresh = nms_threshold
+        self.tiled = tiled
+        self.tile_overlap = tile_overlap
+        self.last_max_score: float = 0.0
         self.backend = None
+
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        if not os.path.exists(ncnn_dir):
+            alt_ncnn = os.path.join(script_dir, ncnn_dir)
+            if os.path.exists(alt_ncnn):
+                ncnn_dir = alt_ncnn
+        if not os.path.exists(onnx_path):
+            alt_onnx = os.path.join(script_dir, onnx_path)
+            if os.path.exists(alt_onnx):
+                onnx_path = alt_onnx
 
         param_path = os.path.join(ncnn_dir, "model.ncnn.param")
         bin_path = os.path.join(ncnn_dir, "model.ncnn.bin")
@@ -104,12 +119,12 @@ class Yolo11nPersonDetector:
         chw = np.transpose(rgb, (2, 0, 1)).astype(np.float32) / 255.0
         return np.ascontiguousarray(chw), ratio, dw, dh
 
-    def detect(self, frame_bgr: np.ndarray) -> List[Detection]:
+    def _infer_single(self, frame_bgr: np.ndarray) -> List[Detection]:
         orig_h, orig_w = frame_bgr.shape[:2]
         chw, ratio, dw, dh = self._preprocess(frame_bgr)
 
         if self.backend == "ncnn":
-            mat_in = ncnn.Mat(chw)
+            mat_in = ncnn.Mat(chw).clone()
             ex = self.net.create_extractor()
             ex.input("in0", mat_in)
             _, mat_out = ex.extract("out0")
@@ -118,6 +133,54 @@ class Yolo11nPersonDetector:
             raw = self.session.run(None, {self.input_name: chw[None, ...]})[0]
 
         return self._postprocess_yolo11(raw, ratio, dw, dh, orig_w, orig_h)
+
+    @staticmethod
+    def _tile_starts(length: int, tile_size: int, stride: int) -> List[int]:
+        if length <= tile_size:
+            return [0]
+        starts = list(range(0, length - tile_size, stride))
+        if starts[-1] != length - tile_size:
+            starts.append(length - tile_size)
+        return starts
+
+    def detect(self, frame_bgr: np.ndarray) -> List[Detection]:
+        self.last_max_score = 0.0
+        orig_h, orig_w = frame_bgr.shape[:2]
+        all_dets = self._infer_single(frame_bgr)
+
+        if self.tiled and (orig_w > self.imgsz or orig_h > self.imgsz):
+            stride = max(1, int(round(self.imgsz * (1.0 - self.tile_overlap))))
+            tile_w = min(self.imgsz, orig_w)
+            tile_h = min(self.imgsz, orig_h)
+            xs = self._tile_starts(orig_w, tile_w, stride)
+            ys = self._tile_starts(orig_h, tile_h, stride)
+
+            for y0 in ys:
+                for x0 in xs:
+                    tile = frame_bgr[y0 : y0 + tile_h, x0 : x0 + tile_w]
+                    for det in self._infer_single(tile):
+                        all_dets.append(
+                            Detection(
+                                xmin=det.xmin + x0,
+                                ymin=det.ymin + y0,
+                                xmax=det.xmax + x0,
+                                ymax=det.ymax + y0,
+                                confidence=det.confidence,
+                                class_id=det.class_id,
+                            )
+                        )
+
+        if not all_dets:
+            return []
+
+        boxes_xywh = [
+            [d.xmin, d.ymin, d.xmax - d.xmin, d.ymax - d.ymin] for d in all_dets
+        ]
+        scores = [d.confidence for d in all_dets]
+        indices = cv2.dnn.NMSBoxes(boxes_xywh, scores, self.conf_thresh, self.nms_thresh)
+        if len(indices) == 0:
+            return []
+        return [all_dets[int(idx)] for idx in np.array(indices).flatten()]
 
     def _postprocess_yolo11(
         self,
@@ -135,6 +198,8 @@ class Yolo11nPersonDetector:
 
         # Column 4 is COCO class 0 (person)
         scores = raw[:, 4]
+        if scores.size > 0:
+            self.last_max_score = max(self.last_max_score, float(np.max(scores)))
         mask = scores >= self.conf_thresh
         if not np.any(mask):
             return []
@@ -151,6 +216,11 @@ class Yolo11nPersonDetector:
         y1 = np.clip((cy - h * 0.5 - dh) / ratio, 0.0, float(orig_h))
         x2 = np.clip((cx + w * 0.5 - dw) / ratio, 0.0, float(orig_w))
         y2 = np.clip((cy + h * 0.5 - dh) / ratio, 0.0, float(orig_h))
+
+        valid = (x2 - x1 > 2.0) & (y2 - y1 > 2.0)
+        if not np.any(valid):
+            return []
+        x1, y1, x2, y2, scores = x1[valid], y1[valid], x2[valid], y2[valid], scores[valid]
 
         boxes_xywh = np.stack([x1, y1, x2 - x1, y2 - y1], axis=1).tolist()
         indices = cv2.dnn.NMSBoxes(boxes_xywh, scores.tolist(), self.conf_thresh, self.nms_thresh)
